@@ -80,6 +80,7 @@ import sqlite3
 import sys
 import time
 import urllib.request
+import uuid
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -127,8 +128,15 @@ OBSIDIAN_CURATED = env_value("ARXIV_OBSIDIAN_CURATED", os.path.join(BASE_DIR, "v
 CURATED_DIRS = ("concepts", "entities")
 SKIP_DIRS = {"gemini"}  # bulk work docs, not personal interests
 
-ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
-JEV_MODEL = "typesafe/jev-1.13"  # OpenRouter only -- Go/Zen carry no systemone
+# Jev transport. Default is the OpenCode Go subscription endpoint (decisions path);
+# JEV_ENDPOINT / JEV_MODEL give a one-line rollback to OpenRouter, e.g.
+#   JEV_ENDPOINT=https://openrouter.ai/api/alpha/decisions JEV_MODEL=typesafe/jev-1.14
+ENDPOINT = os.environ.get("JEV_ENDPOINT", "https://opencode.ai/zen/go/v1/systemone")
+JEV_MODEL = os.environ.get("JEV_MODEL", "jev-1.14")  # Go ids are BARE; OR needs vendor/model
+JEV_FALLBACK = os.environ.get("JEV_FALLBACK", "on").lower() not in ("0", "off", "no", "false")
+OR_ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
+OR_MODEL = "typesafe/jev-1.14"
+JEV_FALLBACK_LOG = os.path.expanduser("~/.hermes/logs/jev_fallback.log")
 
 UPDATED_RE = re.compile(r"^updated:\s*(\d{4}-\d{2}-\d{2})", re.M)
 DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
@@ -206,36 +214,108 @@ _KEY: str | None = None
 # Jev client
 # ---------------------------------------------------------------------------
 
+_JEV_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+_JEV_SESSION = uuid.uuid4().hex
+
+
+def _is_go(endpoint: str) -> bool:
+    return "opencode.ai" in endpoint
+
+
+def _key_for(endpoint: str) -> str:
+    """The key for the endpoint in play: Go's key on Go, OpenRouter's on OpenRouter."""
+    return env_value("OPENCODE_GO_API_KEY" if _is_go(endpoint) else "OPENROUTER_API_KEY")
+
+
 def api_key() -> str:
-    """OPENROUTER_API_KEY from env, else ~/.hermes/.env. Jev is OpenRouter-only."""
+    """Key for the configured endpoint. Go needs browser UA + session header on top."""
     global _KEY
     if _KEY is None:
-        _KEY = env_value("OPENROUTER_API_KEY")
+        _KEY = _key_for(ENDPOINT)
     return _KEY
 
 
+def _headers(endpoint: str) -> dict:
+    h = {"Content-Type": "application/json",
+         "Authorization": "Bearer " + _key_for(endpoint),
+         "User-Agent": _JEV_UA}
+    if _is_go(endpoint):
+        # Cloudflare answers 403/1010 with the default UA; Go answers 400 MissingSessionID.
+        h["x-opencode-session"] = _JEV_SESSION
+    return h
+
+
+def or_model(model: str) -> str:
+    return model if "/" in model else "typesafe/" + model
+
+
+def _note_fallback(msg: str) -> None:
+    """Fallback notices go to a log file, never stdout: quiet wrappers alert on any output."""
+    try:
+        with open(JEV_FALLBACK_LOG, "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+def _why(exc):
+    """Short 'what actually failed' string for the fallback log (status + body head)."""
+    code = getattr(exc, "code", None)
+    detail = ""
+    try:
+        if hasattr(exc, "read"):
+            detail = exc.read().decode(errors="replace")[:180].replace("\n", " ")
+    except Exception:  # noqa: BLE001
+        detail = ""
+    return ("HTTP %s %s" % (code, detail)) if code else "%s %s" % (type(exc).__name__,
+                                                                 str(exc)[:120])
+
+
+
+def _bill(usage: dict) -> float:
+    """Billed cost; on Go that is 0 and the real value sits in usage.opencode.list_cost."""
+    billed = usage.get("cost")
+    if billed:
+        return float(billed)
+    return float((usage.get("opencode") or {}).get("list_cost") or 0.0)
+
+
+def _post(endpoint: str, model: str, payload: dict, timeout: int) -> dict:
+    body = dict(payload, model=model)
+    req = urllib.request.Request(endpoint, data=json.dumps(body).encode(),
+                                 headers=_headers(endpoint), method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
 def jev_decide(state: str, questions: dict, timeout: int = 90) -> dict | None:
-    """POST one decisions call. Returns the parsed body or None. Never raises."""
-    if not api_key():
-        return None
-    payload = {"model": JEV_MODEL, "state": state, "questions": questions}
-    req = urllib.request.Request(
-        ENDPOINT,
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json",
-                 "Authorization": "Bearer " + api_key()},
-        method="POST")
+    """POST one decisions call. Returns the parsed body or None. Never raises.
+
+    Primary is the endpoint in ENDPOINT (OpenCode Go by default). When Go fails and
+    JEV_FALLBACK is on, the same question set is retried once on OpenRouter with the
+    vendor-qualified model id -- a bare id is rejected there.
+    """
+    payload = {"state": state, "questions": questions}
     for attempt in (1, 2):
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = json.loads(resp.read().decode())
+            body = _post(ENDPOINT, JEV_MODEL, payload, timeout)
+        except Exception as exc:
+            body = None
+            if _is_go(ENDPOINT) and JEV_FALLBACK:
+                try:
+                    body = _post(OR_ENDPOINT, or_model(JEV_MODEL), payload, min(timeout, 60))
+                    _note_fallback("arxiv: Go failed (%s) -- served by OpenRouter %s"
+                                   % (type(exc).__name__, or_model(JEV_MODEL)))
+                except Exception as exc2:
+                    _note_fallback("arxiv: Go failed (%s), OpenRouter failed (%s)"
+                                   % (_why(exc), _why(exc2)))
+        if body is not None:
             usage = body.get("usage") or {}
             _STATS["calls"] += 1
-            _STATS["cost"] += usage.get("cost") or 0.0
+            _STATS["cost"] += _bill(usage)
             return body
-        except Exception:
-            if attempt == 1:
-                time.sleep(1.5)
+        if attempt == 1:
+            time.sleep(1.5)
     return None
 
 
@@ -555,7 +635,8 @@ def main() -> int:
     print(f"  sources: {len(notes)} dated notes (last {window}d), "
           f"{n_papers} arxiv papers")
     print(f"  judged: {len(accepted) + len(rejected)} candidates "
-          f"(Jev calls {_STATS['calls']}, cost ${_STATS['cost']:.5f})")
+          f"(Jev calls {_STATS['calls']}, cost ${_STATS['cost']:.5f}"
+          f"{' list value, billed to Go subscription' if _is_go(ENDPOINT) else ''})")
 
     if accepted:
         print("  NEW interests:")
