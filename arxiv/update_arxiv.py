@@ -5,6 +5,7 @@ Search queries loaded from queries.json for easy external editing.
 Runs via cron. Deduplicates by arxiv_id.
 """
 
+import argparse
 import sqlite3
 import re
 import time
@@ -21,6 +22,7 @@ BASE_DIR = os.path.dirname(__file__)
 DB_PATH = os.path.join(BASE_DIR, "arxiv_papers.db")
 RAW_DIR = os.path.join(BASE_DIR, "raw")
 QUERIES_PATH = os.path.join(BASE_DIR, "queries.json")
+CURSOR_PATH = os.path.join(BASE_DIR, ".pull_cursor.json")
 
 MAX_RESULTS_PER_QUERY = 15
 
@@ -236,8 +238,38 @@ def store_papers(conn, papers):
     return new_count
 
 
-def main():
+def load_cursor():
+    """Where the next shard starts. Survives restarts; safe to delete."""
+    try:
+        with open(CURSOR_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return {"next_index": int(data.get("next_index", 0))}
+    except (OSError, ValueError, TypeError):
+        return {"next_index": 0}
+
+
+def save_cursor(index, query_name):
+    tmp = CURSOR_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"next_index": index,
+                   "last_run": datetime.datetime.now().isoformat(timespec="seconds"),
+                   "last_query": query_name}, fh, indent=2)
+    os.replace(tmp, CURSOR_PATH)
+
+
+def main(argv=None):
     global _PULL_DEADLINE
+    ap = argparse.ArgumentParser(description="Pull a shard of the arXiv query set.")
+    ap.add_argument("--per-run", type=int, default=7,
+                    help="queries per run (0 = all). 28 queries / 7 = a 4-day cycle.")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="show the shard without making any request or moving the cursor")
+    ap.add_argument("--reset-cursor", action="store_true", help="restart at query 1")
+    args = ap.parse_args(argv)
+
+    if args.reset_cursor:
+        save_cursor(0, "(reset)")
+
     print(f"=== Arxiv Update: {datetime.datetime.now().isoformat()} ===")
     print(f"  Retry policy: {MAX_ATTEMPTS} attempts, retryable={sorted(RETRYABLE_STATUS)}, "
           f"pull budget {PULL_TIME_BUDGET}s")
@@ -268,7 +300,27 @@ def main():
     consecutive_failures = 0
     failures = 0
     queries_run = 0
-    for query_name, query_string in queries.items():
+
+    # --- sharding: one slice per run, cursor persisted between runs ----------
+    names = list(queries.keys())
+    total_q = len(names)
+    per_run = args.per_run if args.per_run and args.per_run > 0 else total_q
+    start = load_cursor()["next_index"] % total_q if total_q else 0
+    selected = [names[(start + i) % total_q] for i in range(min(per_run, total_q))]
+    shard_total = (total_q + per_run - 1) // per_run
+    shard_no = start // per_run + 1
+    print(f"  Shard {shard_no}/{shard_total}: queries {start + 1}-"
+          f"{start + len(selected)} of {total_q}")
+
+    if args.dry_run:
+        for name in selected:
+            print(f"  would fetch: {name}")
+        print("  (dry run: no requests made, cursor unchanged)")
+        conn.close()
+        return
+
+    for query_name in selected:
+        query_string = queries[query_name]
         if queries_run:
             time.sleep(REQUEST_DELAY)  # arXiv: <=1 request per 3s
         queries_run += 1
@@ -290,6 +342,8 @@ def main():
         consecutive_failures = 0
         new_p = store_papers(conn, papers)
         total_new += new_p
+        start = (start + 1) % total_q
+        save_cursor(start, query_name)
     
     c.execute("SELECT COUNT(*) FROM papers")
     total = c.fetchone()[0]
@@ -302,7 +356,8 @@ def main():
     # to look identical, which is how a total collection failure went unnoticed.
     print(
         f"ARXIV_PULL_RESULT: new={total_new} failed={failures} "
-        f"queries_run={queries_run} last_error={_LAST_ERROR or 'none'}"
+        f"queries_run={queries_run} shard={shard_no}/{shard_total} "
+        f"next={start + 1} total_queries={total_q} last_error={_LAST_ERROR or 'none'}"
     )
 
 

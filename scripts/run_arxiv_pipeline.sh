@@ -9,8 +9,9 @@
 # slow/throttled step can NEVER take the report down with it. `timeout` exits
 # 124 when it fires — reported below rather than silently swallowed.
 #
-# Order: pull -> report. The influential (most-cited) channel used to run here
-# and was moved to its own Tuesday job — see the note below.
+# The PULL no longer runs here. It is a daily shard (run_arxiv_pull.sh, 7
+# queries/run over a 4-day cycle) so it never burns the whole arXiv budget in
+# one morning. This job summarises the last 7 pull logs and writes the report.
 #
 # `python3 -u` everywhere: Python block-buffers stdout when redirected, so the
 # logs used to sit at 0 bytes during a hang and the failure looked silent.
@@ -25,11 +26,25 @@ DAY=$(date +%F)
 PULL_LOG="$LOG_DIR/pull_$DAY.log"
 REPORT_LOG="$LOG_DIR/report_$DAY.log"
 
-# Step 1: Pull new papers (~28 queries, 3.5s apart; aborts early if arXiv stays down).
-#         Budget 660s vs the script's own 600s PULL_TIME_BUDGET, so retries are
-#         clamped by the script and `timeout` stays the outer backstop.
-timeout 660 python3 -u update_arxiv.py > "$PULL_LOG" 2>&1
-PULL_STATUS=$?
+# Step 1: the pull is a DAILY shard now (run_arxiv_pull.sh). Summarise the last
+#         seven pull logs here instead of hitting arXiv from the report job.
+RECENT_PULLS=$(ls -1 "$LOG_DIR"/pull_*.log 2>/dev/null | sort | tail -7)
+PULL_RUNS=0
+PULL_NEW=0
+PULL_FAILED=0
+if [ -n "$RECENT_PULLS" ]; then
+    PULL_RUNS=$(grep -ah "ARXIV_PULL_RESULT:" $RECENT_PULLS 2>/dev/null | wc -l | tr -d ' ')
+    PULL_NEW=$(grep -ah "ARXIV_PULL_RESULT:" $RECENT_PULLS 2>/dev/null \
+        | sed -n 's/.*new=\([0-9][0-9]*\).*/\1/p' | awk '{s+=$1} END {print s+0}')
+    PULL_FAILED=$(grep -ah "ARXIV_PULL_RESULT:" $RECENT_PULLS 2>/dev/null \
+        | sed -n 's/.*failed=\([0-9][0-9]*\).*/\1/p' | awk '{s+=$1} END {print s+0}')
+fi
+PULL_STATUS=0
+NEWEST_PULL=$(ls -1t "$LOG_DIR"/pull_*.log 2>/dev/null | head -1)
+PULL_AGE_DAYS=99
+if [ -n "$NEWEST_PULL" ]; then
+    PULL_AGE_DAYS=$(( ( $(date +%s) - $(date -r "$NEWEST_PULL" +%s) ) / 86400 ))
+fi
 
 # arXiv ToU: "no more than one request every three seconds" applies across ALL
 # of this client's requests. The influential channel now runs on its own day,
@@ -60,25 +75,20 @@ status_note() {
 # A genuinely quiet week (failed=0) and a dead pull (failed>0) used to be
 # indistinguishable, which is how the 2026-09-28 total collection failure
 # reached the user as silence instead of an alert.
-PULL_RESULT=$(grep -a "ARXIV_PULL_RESULT:" "$PULL_LOG" 2>/dev/null | tail -1)
-PULL_NEW=$(printf '%s' "$PULL_RESULT" | sed -n 's/.*new=\([0-9][0-9]*\).*/\1/p')
-PULL_FAILED=$(printf '%s' "$PULL_RESULT" | sed -n 's/.*failed=\([0-9][0-9]*\).*/\1/p')
-PULL_NEW=${PULL_NEW:-0}
-PULL_FAILED=${PULL_FAILED:-0}
 
 echo "=== Arxiv Pipeline Run: $(date) ==="
-echo "Pull:        $(status_note "$PULL_STATUS") -- $(tail -1 "$PULL_LOG" 2>/dev/null)"
+echo "Pull:        $PULL_RUNS shard runs in the last 7 logs, newest ${PULL_AGE_DAYS}d old -- new=$PULL_NEW failed=$PULL_FAILED"
 echo "Influential: moved to its own Tuesday job (clean arXiv budget)"
 echo "Report:      $(status_note "$REPORT_STATUS") -- $(tail -1 "$REPORT_LOG" 2>/dev/null)"
 echo ""
-if [ "$PULL_FAILED" -gt 0 ] || [ "$PULL_STATUS" -ne 0 ]; then
+if [ "$PULL_FAILED" -gt 0 ] || [ "$PULL_AGE_DAYS" -gt 3 ]; then
     echo "*** COLLECTION FAILURE — DO NOT REPORT THIS AS A QUIET WEEK ***"
     if [ "$PULL_FAILED" -gt 0 ]; then
-        echo "arXiv query failures means the pull did not complete: ${PULL_FAILED} queries"
-        echo "failed after retries and ${PULL_NEW} new papers were ingested. Any 'no new"
-        echo "papers' message below is an artefact of the failure, not a real result."
-        echo "Full fetch errors:"
-        grep -a -E "ERROR fetching|ABORT:|gave up after" "$PULL_LOG" 2>/dev/null | tail -20
+        echo "The newest pull shard is ${PULL_AGE_DAYS} days old (expected <=1) and"
+        echo "$PULL_FAILED queries failed across $PULL_RUNS runs. Any 'no new papers' message below"
+        echo "is an artefact of the failure, not a real result."
+        echo "Recent pull errors:"
+        grep -ah -E "ERROR fetching|ABORT:|gave up after" $RECENT_PULLS 2>/dev/null | tail -20
     else
         echo "The pull script exited rc=${PULL_STATUS} (124 = hard timeout) without a"
         echo "completion summary, so the pull did not finish. Treat any 'no new papers'"
