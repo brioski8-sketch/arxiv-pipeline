@@ -46,18 +46,26 @@ USER_AGENT = f"HermesArxivBriefing/1.0 (mailto:{MAILTO})"
 REQUEST_DELAY = 5.0           # seconds between arXiv queries (policy: >=3s)
 HTTP_TIMEOUT = 20             # per-request; a hang here fails the query fast
 MAX_ATTEMPTS = 4              # 1 try + 3 retries on ANY retryable failure
-RETRY_BACKOFF = 10            # seconds, scaled by attempt number
+# 429 is a throttle, not a hiccup: arXiv asks the whole IP to slow down, so waiting
+# 10s and retrying just re-trips it. Measured 2026-12-01: the job spent its entire
+# 420s wrapper budget inside 10s/20s retries and died at rc=124 without finishing a
+# single topic. 30/60/120 gives the throttle time to clear.
+BACKOFF_SCHEDULE = (30, 60, 120)   # seconds before retry 2, 3, 4
 # 2026-09-28: arXiv's edge answered HTTP 406 to every query for this step too.
 # Retry the whole retryable class (406/5xx/transport), not just 429, and abort
 # only when the API is genuinely down rather than on a transient hiccup.
 RETRYABLE_STATUS = {406, 408, 425, 429, 500, 502, 503, 504}
-MAX_CONSECUTIVE_FAILURES = 10  # abort once arXiv is really down, not on a blip
-# Hard wall-clock budget for this script. It MUST finish in time for
-# generate_report.py to run inside the wrapper's 600s cron cap — a throttled
-# arXiv used to burn ~25 min here and kill the report with it. On overrun we
-# stop enriching, store what we have, and do NOT stamp the marker (so the next
-# run retries) instead of dying.
-TIME_BUDGET = 300
+# 3, not 10: there are only 10 queries in queries.json, so a threshold of 10 could
+# never fire — every run either finished or was killed by the wrapper instead of
+# stopping cleanly. Three dead topics in a row means arXiv is down for us today.
+MAX_CONSECUTIVE_FAILURES = 3
+# Hard wall-clock budget for this script. The wrapper's `timeout` sits above this
+# (1080s) and cron's script_timeout_seconds is 1200, so the script always stops
+# itself first and still stores what it found.
+TIME_BUDGET = 960
+# Topics already finished on a given day, so a killed or throttled run resumes
+# instead of starting over at topic one. Reset when the date changes.
+PROGRESS_FILE = os.path.join(BASE_DIR, ".influential_progress.json")
 
 # Set by main(); lets a retry sleep be clamped so it can never overrun the budget.
 _DEADLINE = None
@@ -69,6 +77,32 @@ def time_left():
     if _DEADLINE is None:
         return float("inf")
     return _DEADLINE - time.monotonic()
+
+
+def backoff_wait(attempt):
+    """Seconds before retry (0-based attempt index), clamped to the remaining budget."""
+    base = BACKOFF_SCHEDULE[min(attempt, len(BACKOFF_SCHEDULE) - 1)]
+    return max(1.0, min(float(base), time_left()))
+
+
+def _load_progress():
+    """Topics already finished today. Empty set on a new day or a bad file."""
+    try:
+        with open(PROGRESS_FILE) as f:
+            state = json.load(f)
+        if state.get("date") == datetime.date.today().isoformat():
+            return set(state.get("done") or [])
+    except (OSError, ValueError, AttributeError):
+        pass
+    return set()
+
+
+def _save_progress(done):
+    try:
+        with open(PROGRESS_FILE, "w") as f:
+            json.dump({"date": datetime.date.today().isoformat(), "done": sorted(done)}, f)
+    except OSError as e:
+        print(f"  (could not save resume state: {e})")
 
 NS = {
     "atom": "http://www.w3.org/2005/Atom",
@@ -115,7 +149,7 @@ def arxiv_relevance(query_string, max_results=RELEVANCE_RESULTS):
             last_err = f"HTTP {e.code} {e.reason}"
             retryable = e.code in RETRYABLE_STATUS
             if retryable and attempt < MAX_ATTEMPTS - 1 and time_left() > 0:
-                wait = min(RETRY_BACKOFF * (attempt + 1), time_left())
+                wait = backoff_wait(attempt)
                 print(
                     f"  [{e.code}] transient, retrying in {wait:.0f}s "
                     f"(attempt {attempt + 2}/{MAX_ATTEMPTS})..."
@@ -128,7 +162,7 @@ def arxiv_relevance(query_string, max_results=RELEVANCE_RESULTS):
         except Exception as e:
             last_err = f"{type(e).__name__}: {e}"
             if attempt < MAX_ATTEMPTS - 1 and time_left() > 0:
-                wait = min(RETRY_BACKOFF * (attempt + 1), time_left())
+                wait = backoff_wait(attempt)
                 print(
                     f"  [{type(e).__name__}] transient, retrying in {wait:.0f}s "
                     f"(attempt {attempt + 2}/{MAX_ATTEMPTS})..."
@@ -236,7 +270,13 @@ def main():
     consecutive_failures = 0
     failures = 0
     queries_run = 0
+    done_today = _load_progress()
+    if done_today:
+        print(f"  Resuming — {len(done_today)} topic(s) already finished earlier today.")
     for query_name, query_string in queries.items():
+        if query_name in done_today:
+            print(f"  {query_name}: already done today, skipping")
+            continue
         if queries_run:
             time.sleep(REQUEST_DELAY)  # arXiv: <=1 request per 3s
         queries_run += 1
@@ -261,6 +301,8 @@ def main():
 
         consecutive_failures = 0
         hits_by_query[query_name] = hits
+        done_today.add(query_name)
+        _save_progress(done_today)
         print(f"  {query_name}: {len(hits)} relevance hits")
 
     # 2. Enrich citations once per unique paper — bounded by TIME_BUDGET so a
@@ -323,9 +365,16 @@ def main():
         # Partial enrich only — leave the marker alone so the next run retries
         # the citation lookups instead of waiting out the 7-day window.
         print(f"  Marker NOT stamped ({skipped} papers left unenriched; next run retries).")
+    elif failures:
+        # Topics that never answered would otherwise be recorded as a clean week.
+        print(f"  Marker NOT stamped ({failures} topic(s) failed; next run retries them).")
     else:
         with open(MARKER_FILE, "w") as f:
             f.write(datetime.datetime.now().isoformat())
+        try:
+            os.remove(PROGRESS_FILE)  # clean run — no resume state to keep
+        except OSError:
+            pass
 
     print(f"\n=== Done. {added} new influential papers added, {updated} existing papers' citations backfilled, {duplicates} duplicate title(s) skipped. ===")
     print(
