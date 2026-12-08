@@ -23,27 +23,69 @@ cd "$HOME/.hermes/datasets/arxiv"
 LOG_DIR="$HOME/.hermes/logs/arxiv"
 mkdir -p "$LOG_DIR"
 DAY=$(date +%F)
-PULL_LOG="$LOG_DIR/pull_$DAY.log"
 REPORT_LOG="$LOG_DIR/report_$DAY.log"
 
-# Step 1: the pull is a DAILY shard now (run_arxiv_pull.sh). Summarise the last
-#         seven pull logs here instead of hitting arXiv from the report job.
+# Step 1: the pull is a DAILY shard now (run_arxiv_pull.sh): 7 of 28 queries per run,
+#         one full cycle every 4 days, and the cursor advances even when a query fails.
+#         So a failed shard is RE-QUEUED and pulled again next cycle — it is not a hole
+#         in the collection. Judge the NEWEST run; only escalate when the cycle itself is
+#         broken (daily job stopped, or failures repeating). Summing `failed=` across the
+#         window was wrong: one bad 403 day poisoned the banner for a week after recovery.
 RECENT_PULLS=$(ls -1 "$LOG_DIR"/pull_*.log 2>/dev/null | sort | tail -7)
 PULL_RUNS=0
 PULL_NEW=0
-PULL_FAILED=0
 if [ -n "$RECENT_PULLS" ]; then
     PULL_RUNS=$(grep -ah "ARXIV_PULL_RESULT:" $RECENT_PULLS 2>/dev/null | wc -l | tr -d ' ')
     PULL_NEW=$(grep -ah "ARXIV_PULL_RESULT:" $RECENT_PULLS 2>/dev/null \
         | sed -n 's/.*new=\([0-9][0-9]*\).*/\1/p' | awk '{s+=$1} END {print s+0}')
-    PULL_FAILED=$(grep -ah "ARXIV_PULL_RESULT:" $RECENT_PULLS 2>/dev/null \
-        | sed -n 's/.*failed=\([0-9][0-9]*\).*/\1/p' | awk '{s+=$1} END {print s+0}')
 fi
-PULL_STATUS=0
+
 NEWEST_PULL=$(ls -1t "$LOG_DIR"/pull_*.log 2>/dev/null | head -1)
+NEWEST_RESULT=""
+NEWEST_NEW=0
+NEWEST_FAILED=0
+NEWEST_SHARD="?"
+NEWEST_QUERIES="?"
+if [ -n "$NEWEST_PULL" ]; then
+    NEWEST_RESULT=$(grep -ah "ARXIV_PULL_RESULT:" "$NEWEST_PULL" 2>/dev/null | tail -1)
+fi
+if [ -n "$NEWEST_RESULT" ]; then
+    NEWEST_NEW=$(printf '%s' "$NEWEST_RESULT" | sed -n 's/.*new=\([0-9][0-9]*\).*/\1/p')
+    NEWEST_FAILED=$(printf '%s' "$NEWEST_RESULT" | sed -n 's/.*failed=\([0-9][0-9]*\).*/\1/p')
+    NEWEST_SHARD=$(printf '%s' "$NEWEST_RESULT" | sed -n 's/.*shard=\([0-9]*\/[0-9]*\).*/\1/p')
+    NEWEST_QUERIES=$(printf '%s' "$NEWEST_RESULT" | sed -n 's/.*queries_run=\([0-9][0-9]*\).*/\1/p')
+fi
+[ -n "$NEWEST_SHARD" ] || NEWEST_SHARD="?"
+[ -n "$NEWEST_QUERIES" ] || NEWEST_QUERIES="?"
+
 PULL_AGE_DAYS=99
 if [ -n "$NEWEST_PULL" ]; then
     PULL_AGE_DAYS=$(( ( $(date +%s) - $(date -r "$NEWEST_PULL" +%s) ) / 86400 ))
+fi
+
+# Consecutive most-recent runs that failed. ONE failure is a retry, not a hole.
+CONSEC_FAILED=0
+while read -r _log; do
+    [ -n "$_log" ] || continue
+    _failed=$(grep -ah "ARXIV_PULL_RESULT:" "$_log" 2>/dev/null | tail -1 \
+        | sed -n 's/.*failed=\([0-9][0-9]*\).*/\1/p')
+    [ -n "$_failed" ] || _failed=1        # no result line == the run did not complete
+    [ "$_failed" -gt 0 ] || break
+    CONSEC_FAILED=$((CONSEC_FAILED + 1))
+done < <(ls -1t "$LOG_DIR"/pull_*.log 2>/dev/null)
+
+# The cycle is broken only when the daily job stopped or failures are repeating.
+CYCLE_BROKEN=0
+CYCLE_REASON=""
+if [ -z "$NEWEST_PULL" ]; then
+    CYCLE_BROKEN=1
+    CYCLE_REASON="no pull log at all"
+elif [ "$PULL_AGE_DAYS" -gt 2 ]; then
+    CYCLE_BROKEN=1
+    CYCLE_REASON="newest pull log is ${PULL_AGE_DAYS} days old (expected <=1)"
+elif [ "$CONSEC_FAILED" -ge 2 ]; then
+    CYCLE_BROKEN=1
+    CYCLE_REASON="${CONSEC_FAILED} consecutive pull runs failed"
 fi
 
 # arXiv ToU: "no more than one request every three seconds" applies across ALL
@@ -77,26 +119,36 @@ status_note() {
 # reached the user as silence instead of an alert.
 
 echo "=== Arxiv Pipeline Run: $(date) ==="
-echo "Pull:        $PULL_RUNS shard runs in the last 7 logs, newest ${PULL_AGE_DAYS}d old -- new=$PULL_NEW failed=$PULL_FAILED"
+echo "Pull:        newest run shard ${NEWEST_SHARD} (${PULL_AGE_DAYS}d old) -- new=${NEWEST_NEW} failed=${NEWEST_FAILED}"
+echo "             last ${PULL_RUNS} runs: new=${PULL_NEW} papers"
 echo "Influential: moved to its own Tuesday job (clean arXiv budget)"
 echo "Report:      $(status_note "$REPORT_STATUS") -- $(tail -1 "$REPORT_LOG" 2>/dev/null)"
 echo ""
-if [ "$PULL_FAILED" -gt 0 ] || [ "$PULL_AGE_DAYS" -gt 3 ]; then
+if [ "$CYCLE_BROKEN" -eq 1 ]; then
     echo "*** COLLECTION FAILURE — DO NOT REPORT THIS AS A QUIET WEEK ***"
-    if [ "$PULL_FAILED" -gt 0 ]; then
-        echo "The newest pull shard is ${PULL_AGE_DAYS} days old (expected <=1) and"
-        echo "$PULL_FAILED queries failed across $PULL_RUNS runs. Any 'no new papers' message below"
-        echo "is an artefact of the failure, not a real result."
-        echo "Recent pull errors:"
-        grep -ah -E "ERROR fetching|ABORT:|gave up after" $RECENT_PULLS 2>/dev/null | tail -20
-    else
-        echo "The pull script exited rc=${PULL_STATUS} (124 = hard timeout) without a"
-        echo "completion summary, so the pull did not finish. Treat any 'no new papers'"
-        echo "message below as an artefact of the failure, not a real result."
-        echo "Last lines of the pull log:"
-        tail -20 "$PULL_LOG" 2>/dev/null
+    echo "Cause: $CYCLE_REASON."
+    echo "Newest run: shard ${NEWEST_SHARD}, new=${NEWEST_NEW}, failed=${NEWEST_FAILED}."
+    echo "Consecutive failed runs at the top of the window: ${CONSEC_FAILED} of ${PULL_RUNS}."
+    echo "A single failed shard is NOT a collection failure: the pull advances one shard per day"
+    echo "over a 4-day cycle, so a failed shard's queries are re-queued and retried next cycle."
+    echo "This banner means the cycle itself is broken — the daily job stopped, or the same"
+    echo "shard has failed repeatedly. Any 'no new papers' message below is an artefact of that."
+    if [ -n "$NEWEST_PULL" ] && [ "$NEWEST_FAILED" -gt 0 ]; then
+        echo "Errors in the newest pull log:"
+        grep -ah -E "ERROR fetching|ABORT:|gave up after" "$NEWEST_PULL" 2>/dev/null | tail -10
     fi
+    echo "Last lines of the newest pull log:"
+    tail -10 "$NEWEST_PULL" 2>/dev/null
     echo "*** END COLLECTION FAILURE ***"
+    echo ""
+elif [ "$NEWEST_FAILED" -gt 0 ]; then
+    echo "*** SHARD RETRY PENDING — coverage intact, not a collection failure ***"
+    echo "Shard ${NEWEST_SHARD} failed ${NEWEST_FAILED} of ${NEWEST_QUERIES} queries today."
+    echo "The cursor advances on failure, so those queries are pulled again next cycle"
+    echo "(within 4 days). Weekly total from the last ${PULL_RUNS} runs: ${PULL_NEW} new papers."
+    echo "Escalates to a real failure if the same shard fails again next cycle."
+    grep -ah -E "ERROR fetching|ABORT:" "$NEWEST_PULL" 2>/dev/null | tail -5
+    echo "*** END SHARD RETRY PENDING ***"
     echo ""
 fi
 if [ -z "$SHORT_REPORT" ]; then

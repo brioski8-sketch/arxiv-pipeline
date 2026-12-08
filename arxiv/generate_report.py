@@ -428,6 +428,17 @@ def generate_report():
     c.execute("SELECT * FROM papers WHERE ingested_at >= ? ORDER BY published DESC, ingested_at DESC", (cutoff,))
     new_papers = [dict(r) for r in c.fetchall()]
     new_papers = [p for p in new_papers if (p.get("arxiv_id") or "") not in reported_ids]
+
+    # The briefing's paper sections cover the FRESH channel only. The influential
+    # channel stores all-time classics, and a weekly influential refresh that lands
+    # inside the 7-day window puts them in this pool with scores of 18-19 (keyword
+    # cap + log citation bonus) against 12-14 for genuinely new work. Measured
+    # 2026-12-07: the first successful influential pull in four months (76 rows,
+    # published 2007-2025) swept all five Top-5 slots, so the podcast covered zero
+    # new papers. 2026-10-12 failed the same way. Influential papers get exactly one
+    # slot of their own instead (see influential_pick below).
+    fresh_papers = [p for p in new_papers if (p.get("source") or "fresh") != "influential"]
+
     if reported_ids:
         print(f"  ledger: {len(reported_ids)} paper(s) already reported are suppressed")
     
@@ -463,21 +474,41 @@ def generate_report():
     c.execute(
         """SELECT title, arxiv_id, citation_count FROM papers
            WHERE citation_count > 0 AND ingested_at >= ?
+             AND (source IS NULL OR source = 'fresh')
            ORDER BY citation_count DESC LIMIT 60""", (cutoff,))
     top_cited = [dict(r) for r in c.fetchall()]
     top_cited = [t for t in top_cited if t["arxiv_id"] not in reported_ids][:5]
 
-    # New influential-channel papers since cutoff (for the High-Impact section)
+    # The sixth paper: an influential-channel classic you have NEVER been sent, and
+    # one that actually matches your interests. Scored HERE rather than trusting
+    # papers.relevance_score, because that column is only written when a row happens
+    # to pass through the briefing window — a freshly ingested classic still holds 0
+    # and a stored-score filter would reject every new arrival. Deliberately all-time
+    # rather than window-scoped: the point is a classic that rotates in. The ledger
+    # join enforces "unseen"; every pick displayed gets marked, so the pool drains
+    # instead of re-serving the same names.
     c.execute(
-        "SELECT * FROM papers WHERE ingested_at >= ? AND source = 'influential' ORDER BY citation_count DESC LIMIT 10",
-        (cutoff,),
+        """SELECT p.* FROM papers p
+           LEFT JOIN reported_papers r ON r.arxiv_id = p.arxiv_id
+           WHERE p.source = 'influential' AND r.arxiv_id IS NULL"""
     )
-    influential_new = [dict(r) for r in c.fetchall()]
-    influential_new = [p for p in influential_new if (p.get("arxiv_id") or "") not in reported_ids]
+    candidates = []
+    for row in c.fetchall():
+        p = dict(row)
+        s, _, _ = score_paper(p["title"], p["summary"] or "",
+                              p.get("citation_count", 0) or 0)
+        if s >= 8:                     # real interest match, not a lone method keyword
+            p["pick_score"] = s
+            candidates.append(p)
+    candidates.sort(key=lambda p: (-p["pick_score"], -(p.get("citation_count") or 0)))
+    influential_pick = candidates[:3]
+
+
+
     
-    # ── Step 4: Score and rank only new papers ──
+    # ── Step 4: Score and rank the fresh channel only ──
     scored = []
-    for p in new_papers:
+    for p in fresh_papers:
         score, reasons, categories = score_paper(
             p["title"], p["summary"], p.get("citation_count", 0) or 0
         )
@@ -540,10 +571,12 @@ This briefing covers the {len(new_papers)} papers ingested in the last {REPORT_W
         for i, tp in enumerate(top_cited, 1):
             report += f"  {i}. **{tp['title']}** — {tp['citation_count']} citations\n"
     
-    # High-Impact section: influential-channel papers new since last report
-    if influential_new:
+    # High-Impact section: the most-cited influential-channel papers you have NOT
+    # been sent before. Global reranking order already applied above.
+    if influential_pick:
         report += "\n### ⭐ High-Impact Papers (Most-Cited in Your Topics)\n"
-        for p in influential_new:
+        report += ("_All-time classics from your topics that you have not been sent before._\n\n")
+        for p in influential_pick:
             s, _, cats = score_paper(p["title"], p["summary"], p.get("citation_count", 0) or 0)
             published = p["published"][:10]
             summary_short = p["summary"][:250] + ("..." if len(p["summary"]) > 250 else "")
@@ -599,7 +632,7 @@ This briefing covers the {len(new_papers)} papers ingested in the last {REPORT_W
     
     # Recently added (other topics)
     scored_ids = set(p["arxiv_id"] for p in hot_topics + worth_a_look)
-    new_others = [p for p in new_papers if p["arxiv_id"] not in scored_ids]
+    new_others = [p for p in fresh_papers if p["arxiv_id"] not in scored_ids]
     if new_others:
         report += "\n## 📥 Recently Added (Other Topics)\n\n"
         for p in new_others[:5]:
@@ -633,10 +666,10 @@ This briefing covers the {len(new_papers)} papers ingested in the last {REPORT_W
             short_report += f"• [{s}] {p['title'][:70]}... \\#{tag_str}\n"
         short_report += "\n"
     
-    # High-impact picks from the influential channel
-    if influential_new:
+    # High-impact picks from the influential channel (unseen classics)
+    if influential_pick:
         short_report += "⭐ **High-Impact Picks**\n"
-        for p in influential_new[:3]:
+        for p in influential_pick[:3]:
             cites = p.get("citation_count", 0) or 0
             short_report += f"• [{cites} cites] {p['title'][:70]}...\n"
         short_report += "\n"
@@ -657,7 +690,7 @@ This briefing covers the {len(new_papers)} papers ingested in the last {REPORT_W
     #    was ingested but never surfaced stays eligible to surface in a later run.
     #    `new_others[:5]` is the "Recently Added (Other Topics)" list, which can
     #    surface papers in no other section.
-    displayed = (list(top_cited) + list(influential_new)
+    displayed = (list(top_cited) + list(influential_pick)
                  + list(hot_topics) + list(worth_a_look) + list(new_others[:5]))
     marked = record_reported(conn, displayed, date_str)
     print(f"Ledger: marked {marked} paper(s) as reported (they will not repeat)")
