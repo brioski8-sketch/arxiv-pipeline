@@ -152,11 +152,15 @@ elif [ "$NEWEST_FAILED" -gt 0 ]; then
     echo ""
 fi
 if [ -z "$SHORT_REPORT" ]; then
+    # Plan B (2026-12-12): this used to warn and still exit 0, so a report that was
+    # never written counted as a clean run. A quiet week still writes the file; an
+    # absent file means generate_report.py failed to produce it.
     echo "WARNING: no short report for $(date +%F) — generate_report.py did not write one."
     echo "Last 15 lines of the report log:"
     tail -15 "$REPORT_LOG" 2>/dev/null
+    OUTPUT_RC=4
 fi
 echo "${SHORT_REPORT}"
 echo ""
 echo "Full report: $HOME/.hermes/datasets/arxiv/reports/arxiv_briefing_$(date +%Y-%m-%d).md"
-exit 0
+exit "${OUTPUT_RC:-0}"
